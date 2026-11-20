@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import time
@@ -334,20 +335,57 @@ async def lifespan(app: FastAPI):
     else:
         logger.error("Database never became ready — proceeding anyway")
 
+    # Telegram is optional during web-server startup. A temporary Telegram API
+    # timeout must not prevent the website or scheduled train checks from starting.
     _bot_app = build_application()
     app.state.bot_app = _bot_app
+    app.state.bot_initialized = False
+    app.state.bot_started = False
+    app.state.bot_ready = False
+    app.state.bot_retry_task = None
 
-    await _bot_app.initialize()
-    await _bot_app.start()
+    async def connect_telegram():
+        retry_delay = 30
+        while True:
+            try:
+                if not app.state.bot_initialized:
+                    await _bot_app.initialize()
+                    app.state.bot_initialized = True
+                    logger.info("Telegram bot initialized")
 
-    if WEBHOOK_URL:
-        await _bot_app.bot.set_webhook(
-            url=f"{WEBHOOK_URL}/webhook",
-            drop_pending_updates=True,
-        )
-        logger.info(f"Webhook set → {WEBHOOK_URL}/webhook")
+                if not app.state.bot_started:
+                    await _bot_app.start()
+                    app.state.bot_started = True
+                    logger.info("Telegram application started")
+
+                if not WEBHOOK_URL:
+                    logger.warning("WEBHOOK_URL not set — Telegram webhook cannot be enabled")
+                    return
+
+                await _bot_app.bot.set_webhook(
+                    url=f"{WEBHOOK_URL.rstrip('/')}/webhook",
+                    drop_pending_updates=False,
+                )
+                app.state.bot_ready = True
+                logger.info("Telegram webhook is ready")
+                return
+
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                app.state.bot_ready = False
+                logger.exception(
+                    "Telegram connection/setup failed; retrying in %s seconds",
+                    retry_delay,
+                )
+                await asyncio.sleep(retry_delay)
+
+    if BOT_TOKEN and WEBHOOK_URL:
+        app.state.bot_retry_task = asyncio.create_task(connect_telegram())
     else:
-        logger.warning("WEBHOOK_URL not set — bot will not receive messages!")
+        logger.warning(
+            "BOT_TOKEN or WEBHOOK_URL is missing — Telegram bot will remain disabled"
+        )
 
     scheduler.add_job(
         check_alerts,
@@ -373,8 +411,26 @@ async def lifespan(app: FastAPI):
     yield
 
     # Shutdown
-    await _bot_app.stop()
-    await _bot_app.shutdown()
+    retry_task = app.state.bot_retry_task
+    if retry_task:
+        retry_task.cancel()
+        try:
+            await retry_task
+        except asyncio.CancelledError:
+            pass
+
+    if app.state.bot_started:
+        try:
+            await _bot_app.stop()
+        except Exception:
+            logger.exception("Error while stopping Telegram application")
+
+    if app.state.bot_initialized:
+        try:
+            await _bot_app.shutdown()
+        except Exception:
+            logger.exception("Error while shutting down Telegram application")
+
     scheduler.shutdown()
     logger.info("Shutdown complete")
 
@@ -386,6 +442,8 @@ templates = Jinja2Templates(directory="templates")
 # ── Webhook endpoint ──────────────────────────────────────────────────────────
 @app.post("/webhook")
 async def webhook(request: Request):
+    if not getattr(request.app.state, "bot_ready", False):
+        raise HTTPException(status_code=503, detail="Telegram bot is temporarily unavailable")
     data = await request.json()
     tg_update = Update.de_json(data, request.app.state.bot_app.bot)
     await request.app.state.bot_app.process_update(tg_update)
