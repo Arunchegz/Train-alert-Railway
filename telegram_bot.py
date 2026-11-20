@@ -463,7 +463,16 @@ async def delete_alert(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 # ── App builder ───────────────────────────────────────────────────────────────
 def build_application() -> Application:
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        # Longer network timeouts help absorb brief Telegram API latency.
+        .connect_timeout(10)
+        .read_timeout(30)
+        .write_timeout(30)
+        .pool_timeout(10)
+        .build()
+    )
 
     conv_handler = ConversationHandler(
         entry_points=[CommandHandler("addalert", add_alert_start)],
