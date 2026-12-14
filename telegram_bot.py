@@ -25,7 +25,7 @@ from telegram.ext import (
     filters,
 )
 
-from models import alerts, engine
+from models import DEFAULT_CHECK_INTERVAL_MINUTES, alerts, engine
 from railway import IST, get_http_session, now_ist, parse_journey_date, today_ist
 from scheduler import scheduler
 
@@ -35,6 +35,13 @@ WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "")
 BOT_API_URL = os.environ.get("BOT_API_URL", "https://api.telegram.org/bot")
 MANUAL_CHECK_COOLDOWN_SECONDS = int(os.environ.get("MANUAL_CHECK_COOLDOWN_SECONDS", "30"))
 SNOOZE_MINUTES = int(os.environ.get("SNOOZE_MINUTES", "15"))
+
+MIN_INTERVAL_MINUTES = 1
+MAX_INTERVAL_MINUTES = 1440  # 24 hours
+INTERVAL_PRESETS = [
+    [(1, "1 min"), (3, "3 min"), (5, "5 min")],
+    [(10, "10 min"), (30, "30 min"), (60, "1 hour")],
+]
 
 logger = logging.getLogger("train-alert.bot")
 
@@ -46,8 +53,11 @@ logger = logging.getLogger("train-alert.bot")
     JOURNEY_DATE,
     CLASS_CODE,
     ALERT_ON,
+    CHECK_INTERVAL,
     CONFIRM,
-) = range(7)
+) = range(8)
+
+EDIT_INTERVAL_CUSTOM = 100
 
 CLASS_OPTIONS = [["SL", "3A", "3E"], ["2A", "1A", "CC"], ["2S", "EC", "FC"]]
 ALL_CLASSES_ORDERED = [c for row in CLASS_OPTIONS for c in row]
@@ -61,8 +71,56 @@ ALERT_ON_MAPPING = {
 ALERT_ON_OPTIONS = [list(ALERT_ON_MAPPING.keys())]
 
 STATION_RE = re.compile(r"^[A-Z0-9]{1,5}$")
+INTERVAL_RE = re.compile(r"^\s*(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?\s*$", re.I)
 
 _last_manual_check: dict[str, float] = {}
+
+
+# ── Interval parsing & formatting ─────────────────────────────────────────────
+def parse_interval_minutes(raw: str) -> int:
+    """
+    Parse user interval input such as '5', '15m', '30 min', '1h', '2 hours' into minutes.
+    Valid range: 1 to 1440 minutes (24 hours).
+    """
+    match = INTERVAL_RE.match(str(raw))
+    if not match:
+        raise ValueError("Enter a number of minutes (e.g. 2, 15, 45m, or 2h)")
+
+    value = int(match.group(1))
+    unit = (match.group(2) or "m").lower()
+    minutes = value * 60 if unit.startswith("h") else value
+
+    if not (MIN_INTERVAL_MINUTES <= minutes <= MAX_INTERVAL_MINUTES):
+        raise ValueError(
+            f"Interval must be between {MIN_INTERVAL_MINUTES} min and {MAX_INTERVAL_MINUTES} min (24h)"
+        )
+    return minutes
+
+
+def format_interval(minutes: Optional[int]) -> str:
+    """Human-friendly interval label (e.g. '1m', '15m', '1h', '1h 30m')."""
+    mins = max(MIN_INTERVAL_MINUTES, int(minutes or DEFAULT_CHECK_INTERVAL_MINUTES))
+    if mins < 60:
+        return f"{mins}m"
+    hours, rem = divmod(mins, 60)
+    return f"{hours}h" if rem == 0 else f"{hours}h {rem}m"
+
+
+def parse_iso_ist(raw: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO timestamp string into an IST-aware datetime."""
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=IST)
+        return dt.astimezone(IST)
+    except ValueError:
+        return None
+
+
+# Alias kept for clarity
+parse_snooze_until = parse_iso_ist
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -99,7 +157,7 @@ def send_alert(chat_id: str, message: str) -> None:
 
 
 def send_buzz_message(chat_id: str, alert_id: int, message: str) -> None:
-    """Send an HTML-formatted buzz alert with inline Snooze 15m and Stop Alert buttons."""
+    """Send an HTML-formatted buzz alert with inline Snooze and Stop Alert buttons."""
     keyboard = InlineKeyboardMarkup(
         [
             [
@@ -141,7 +199,7 @@ def stop_buzzer(alert_id: int, chat_id: Optional[str] = None) -> bool:
         try:
             scheduler.remove_job(f"buzz_{alert_id}")
         except Exception:
-            pass  # Job may not exist or already stopped
+            pass
         logger.info("Stopped buzzer and deleted alert %s", alert_id)
 
     return deleted
@@ -153,7 +211,6 @@ def snooze_buzzer(
     """
     Snooze an alert for `minutes`: stops the active buzz job, sets is_buzzing=False,
     and records snoozed_until in IST.
-    Returns the IST resume datetime if the alert existed (and matched chat_id), else None.
     """
     resume_at = now_ist() + timedelta(minutes=minutes)
     resume_iso = resume_at.isoformat(timespec="seconds")
@@ -189,9 +246,8 @@ def snooze_buzzer(
 def toggle_pause_alert(alert_id: int, chat_id: str) -> Optional[bool]:
     """
     Toggle pause/resume for an alert owned by chat_id.
-    - If currently paused OR actively snoozed: resumes immediately (is_paused=False, snoozed_until=None).
-    - If currently active: pauses (is_paused=True, is_buzzing=False, snoozed_until=None) and stops buzz job.
-    Returns the new is_paused boolean, or None if not found/not owned.
+    - If paused or actively snoozed: resumes immediately (is_paused=False, snoozed_until=None).
+    - If active: pauses (is_paused=True, is_buzzing=False, snoozed_until=None) and stops buzz job.
     """
     try:
         with engine.begin() as conn:
@@ -240,17 +296,24 @@ def toggle_pause_alert(alert_id: int, chat_id: str) -> Optional[bool]:
     return new_paused
 
 
-def parse_snooze_until(raw: Optional[str]) -> Optional[datetime]:
-    """Parse stored snoozed_until ISO timestamp into an IST-aware datetime."""
-    if not raw:
-        return None
+def update_alert_interval(alert_id: int, chat_id: str, minutes: int) -> bool:
+    """Update check_interval_minutes for an alert owned by chat_id."""
     try:
-        dt = datetime.fromisoformat(raw)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=IST)
-        return dt.astimezone(IST)
-    except ValueError:
-        return None
+        with engine.begin() as conn:
+            result = conn.execute(
+                update(alerts)
+                .where(
+                    and_(
+                        alerts.c.id == alert_id,
+                        alerts.c.telegram_chat_id == str(chat_id),
+                    )
+                )
+                .values(check_interval_minutes=minutes)
+            )
+            return result.rowcount > 0
+    except Exception as exc:
+        logger.error("Error updating interval for alert %s: %s", alert_id, exc)
+        return False
 
 
 def _build_class_keyboard(selected: set[str]) -> InlineKeyboardMarkup:
@@ -284,29 +347,64 @@ def _build_class_keyboard(selected: set[str]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def _build_add_interval_keyboard() -> InlineKeyboardMarkup:
+    """Inline preset + custom keyboard used during /addalert."""
+    rows = [
+        [
+            InlineKeyboardButton(label, callback_data=f"add_intv:{mins}")
+            for mins, label in preset_row
+        ]
+        for preset_row in INTERVAL_PRESETS
+    ]
+    rows.append([InlineKeyboardButton("✏️ Custom value", callback_data="add_intv:custom")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _build_edit_interval_keyboard(alert_id: int, current_mins: int) -> InlineKeyboardMarkup:
+    """Inline preset + custom + back keyboard for editing an existing alert's interval."""
+    rows = []
+    for preset_row in INTERVAL_PRESETS:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"✅ {label}" if mins == current_mins else label,
+                    callback_data=f"edit_intv_set:{alert_id}:{mins}",
+                )
+                for mins, label in preset_row
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton("✏️ Custom", callback_data=f"edit_intv_custom:{alert_id}"),
+            InlineKeyboardButton("⬅️ Back", callback_data="edit_intv_back"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
 def _build_myalerts_keyboard(rows: Sequence) -> InlineKeyboardMarkup:
-    """Build one-tap Pause/Resume and Delete inline buttons for each alert."""
+    """Build one-tap Pause/Resume, Interval, and Delete buttons for each alert."""
     current = now_ist()
     buttons = []
     for i, row in enumerate(rows, 1):
-        label = f"#{i} {row.train_number} ({row.class_code})"
         snooze_dt = parse_snooze_until(getattr(row, "snoozed_until", None))
         is_inactive = bool(getattr(row, "is_paused", False)) or bool(
             snooze_dt and snooze_dt > current
         )
+        interval_label = format_interval(getattr(row, "check_interval_minutes", None))
+
         pause_btn = (
-            InlineKeyboardButton(
-                f"▶️ Resume {label}", callback_data=f"alert_pause_{row.id}"
-            )
+            InlineKeyboardButton(f"▶️ #{i} Resume", callback_data=f"alert_pause_{row.id}")
             if is_inactive
-            else InlineKeyboardButton(
-                f"⏸️ Pause {label}", callback_data=f"alert_pause_{row.id}"
-            )
+            else InlineKeyboardButton(f"⏸️ #{i} Pause", callback_data=f"alert_pause_{row.id}")
+        )
+        interval_btn = InlineKeyboardButton(
+            f"⏱️ {interval_label}", callback_data=f"alert_intv_{row.id}"
         )
         delete_btn = InlineKeyboardButton(
-            f"🗑️ Delete #{i}", callback_data=f"alert_del_{row.id}"
+            f"🗑️ #{i}", callback_data=f"alert_del_{row.id}"
         )
-        buttons.append([pause_btn, delete_btn])
+        buttons.append([pause_btn, interval_btn, delete_btn])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -361,6 +459,7 @@ def format_alert_list(rows: Sequence, header: str) -> str:
     lines = [header, ""]
     for i, row in enumerate(rows, 1):
         state = _format_alert_state(row)
+        interval_str = format_interval(getattr(row, "check_interval_minutes", None))
         last_status = html.escape(_format_last_status(row.last_checked_status))
         last_time = html.escape(row.last_checked_time) if row.last_checked_time else ""
         check_line = (
@@ -373,7 +472,8 @@ def format_alert_list(rows: Sequence, header: str) -> str:
             f"{html.escape(row.from_station)} → {html.escape(row.to_station)}\n"
             f"   Date: {html.escape(row.journey_date)} | "
             f"Class: <b>{html.escape(row.class_code)}</b> | "
-            f"Rule: {html.escape(row.alert_on or 'AVAILABLE')} | {state}\n"
+            f"Rule: {html.escape(row.alert_on or 'AVAILABLE')} | "
+            f"Every <b>{interval_str}</b> | {state}\n"
             f"{check_line}"
         )
     return "\n".join(lines)
@@ -473,36 +573,7 @@ async def handle_snooze_callback(update: Update, context: ContextTypes.DEFAULT_T
         )
 
 
-async def handle_myalerts_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle one-tap Pause/Resume and Delete buttons inside /myalerts."""
-    query = update.callback_query
-    if not query or not query.data or not query.message:
-        return
-
-    match = re.match(r"^alert_(pause|del)_(\d+)$", query.data)
-    if not match:
-        await query.answer()
-        return
-
-    action, raw_id = match.groups()
-    alert_id = int(raw_id)
-    chat_id = str(query.message.chat_id)
-
-    if action == "pause":
-        new_state = await asyncio.to_thread(toggle_pause_alert, alert_id, chat_id)
-        if new_state is None:
-            await query.answer("Alert no longer exists.", show_alert=True)
-        elif new_state:
-            await query.answer("⏸️ Alert paused")
-        else:
-            await query.answer("▶️ Alert resumed")
-    elif action == "del":
-        deleted = await asyncio.to_thread(stop_buzzer, alert_id, chat_id)
-        if deleted:
-            await query.answer("🗑️ Alert deleted")
-        else:
-            await query.answer("Alert already deleted.", show_alert=True)
-
+async def _refresh_myalerts_message(query, chat_id: str) -> None:
     rows = await asyncio.to_thread(_fetch_user_alerts, chat_id)
     if not rows:
         try:
@@ -522,16 +593,199 @@ async def handle_myalerts_action(update: Update, context: ContextTypes.DEFAULT_T
         pass
 
 
+async def handle_myalerts_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle one-tap Pause/Resume, Delete, and Interval-menu buttons inside /myalerts."""
+    query = update.callback_query
+    if not query or not query.data or not query.message:
+        return
+
+    chat_id = str(query.message.chat_id)
+
+    # Open per-alert interval picker
+    if query.data.startswith("alert_intv_"):
+        try:
+            alert_id = int(query.data.split("_", 2)[2])
+        except (ValueError, IndexError):
+            await query.answer()
+            return
+
+        row = await asyncio.to_thread(_fetch_single_alert, alert_id, chat_id)
+        if not row:
+            await query.answer("Alert no longer exists.", show_alert=True)
+            await _refresh_myalerts_message(query, chat_id)
+            return
+
+        current_mins = int(
+            getattr(row, "check_interval_minutes", None) or DEFAULT_CHECK_INTERVAL_MINUTES
+        )
+        await query.answer()
+        try:
+            await query.edit_message_text(
+                text=(
+                    "⏱️ <b>Update Check Interval</b>\n\n"
+                    f"Train <b>{html.escape(row.train_number)}</b> "
+                    f"({html.escape(row.from_station)} → {html.escape(row.to_station)}, "
+                    f"{html.escape(row.journey_date)}, <b>{html.escape(row.class_code)}</b>)\n"
+                    f"Current interval: <b>{format_interval(current_mins)}</b>\n\n"
+                    "Choose a new interval or tap <b>✏️ Custom</b>:"
+                ),
+                parse_mode="HTML",
+                reply_markup=_build_edit_interval_keyboard(alert_id, current_mins),
+            )
+        except Exception:
+            pass
+        return
+
+    # Save preset interval from picker
+    if query.data.startswith("edit_intv_set:"):
+        parts = query.data.split(":")
+        if len(parts) != 3:
+            await query.answer()
+            return
+        try:
+            alert_id = int(parts[1])
+            minutes = int(parts[2])
+        except ValueError:
+            await query.answer()
+            return
+
+        if not (MIN_INTERVAL_MINUTES <= minutes <= MAX_INTERVAL_MINUTES):
+            await query.answer("Invalid interval.", show_alert=True)
+            return
+
+        updated = await asyncio.to_thread(update_alert_interval, alert_id, chat_id, minutes)
+        if updated:
+            await query.answer(f"⏱️ Updated to every {format_interval(minutes)}")
+        else:
+            await query.answer("Alert no longer exists.", show_alert=True)
+        await _refresh_myalerts_message(query, chat_id)
+        return
+
+    # Return from interval picker to /myalerts list
+    if query.data == "edit_intv_back":
+        await query.answer()
+        await _refresh_myalerts_message(query, chat_id)
+        return
+
+    # Pause / Resume / Delete
+    match = re.match(r"^alert_(pause|del)_(\d+)$", query.data)
+    if not match:
+        await query.answer()
+        return
+
+    action, raw_id = match.groups()
+    alert_id = int(raw_id)
+
+    if action == "pause":
+        new_state = await asyncio.to_thread(toggle_pause_alert, alert_id, chat_id)
+        if new_state is None:
+            await query.answer("Alert no longer exists.", show_alert=True)
+        elif new_state:
+            await query.answer("⏸️ Alert paused")
+        else:
+            await query.answer("▶️ Alert resumed")
+    elif action == "del":
+        deleted = await asyncio.to_thread(stop_buzzer, alert_id, chat_id)
+        if deleted:
+            await query.answer("🗑️ Alert deleted")
+        else:
+            await query.answer("Alert already deleted.", show_alert=True)
+
+    await _refresh_myalerts_message(query, chat_id)
+
+
+# ── Custom interval edit conversation (from /myalerts -> ⏱️ -> ✏️ Custom) ──────
+async def edit_interval_custom_start(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    query = update.callback_query
+    if not query or not query.data or not query.message:
+        return ConversationHandler.END
+
+    try:
+        alert_id = int(query.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        await query.answer()
+        return ConversationHandler.END
+
+    chat_id = str(query.message.chat_id)
+    row = await asyncio.to_thread(_fetch_single_alert, alert_id, chat_id)
+    if not row:
+        await query.answer("Alert no longer exists.", show_alert=True)
+        await _refresh_myalerts_message(query, chat_id)
+        return ConversationHandler.END
+
+    context.user_data["edit_interval_alert_id"] = alert_id
+    await query.answer()
+
+    try:
+        await query.edit_message_text(
+            text=(
+                f"✏️ <b>Custom Check Interval</b> for Train <b>{html.escape(row.train_number)}</b> "
+                f"({html.escape(row.class_code)})\n\n"
+                "Reply with a number of minutes between <b>1</b> and <b>1440</b> "
+                "(e.g. <code>2</code>, <code>15</code>, <code>45m</code>, or <code>2h</code>).\n"
+                "Send /cancel to keep the current interval."
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        await query.message.reply_text(
+            "Reply with a custom check interval (1–1440 minutes, e.g. <code>2</code>, <code>15</code>, or <code>2h</code>), or /cancel:",
+            parse_mode="HTML",
+        )
+    return EDIT_INTERVAL_CUSTOM
+
+
+async def edit_interval_custom_save(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    alert_id = context.user_data.get("edit_interval_alert_id")
+    if alert_id is None:
+        return ConversationHandler.END
+
+    try:
+        minutes = parse_interval_minutes(update.message.text)
+    except ValueError as exc:
+        await update.message.reply_text(
+            f"⚠️ {html.escape(str(exc))}. Try again or send /cancel:",
+            parse_mode="HTML",
+        )
+        return EDIT_INTERVAL_CUSTOM
+
+    chat_id = str(update.effective_chat.id)
+    updated = await asyncio.to_thread(update_alert_interval, alert_id, chat_id, minutes)
+    context.user_data.pop("edit_interval_alert_id", None)
+
+    if not updated:
+        await update.message.reply_text("ℹ️ That alert no longer exists.")
+        return ConversationHandler.END
+
+    await update.message.reply_text(
+        f"✅ Check interval updated to every <b>{format_interval(minutes)}</b>.",
+        parse_mode="HTML",
+    )
+
+    rows = await asyncio.to_thread(_fetch_user_alerts, chat_id)
+    if rows:
+        await update.message.reply_text(
+            format_alert_list(rows, "📋 <b>Your alerts:</b>"),
+            parse_mode="HTML",
+            reply_markup=_build_myalerts_keyboard(rows),
+        )
+    return ConversationHandler.END
+
+
 # ── /start & /help ────────────────────────────────────────────────────────────
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "👋 Welcome to <b>Train Alert Bot</b>!\n\n"
         "I'll notify you the moment a ticket matches your alert on IRCTC.\n\n"
         "<b>Commands:</b>\n"
-        "/addalert — Add a new train alert (supports multiple classes)\n"
-        "/myalerts — View, pause/resume, or delete your alerts\n"
+        "/addalert — Add a new train alert (multi-class & custom interval)\n"
+        "/myalerts — View, pause/resume, change interval, or delete alerts\n"
         "/deletealert — Delete a saved alert by number\n"
-        "/checkstatus — Manually check your active alerts now\n"
+        "/checkstatus — Manually check all your active alerts now\n"
         "/cancel — Cancel current operation\n"
         "/help — Show this message",
         parse_mode="HTML",
@@ -544,7 +798,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 # ── /checkstatus ──────────────────────────────────────────────────────────────
 async def check_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Manually trigger an immediate check scoped only to the requesting user."""
+    """Manually trigger an immediate forced check scoped only to the requesting user."""
     chat_id = str(update.effective_chat.id)
     now = time.monotonic()
     last_run = _last_manual_check.get(chat_id, 0.0)
@@ -556,7 +810,7 @@ async def check_status_command(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    check_alerts_fn: Optional[Callable[[Optional[str]], None]] = context.bot_data.get(
+    check_alerts_fn: Optional[Callable[..., None]] = context.bot_data.get(
         "check_alerts_fn"
     )
     if not check_alerts_fn:
@@ -567,7 +821,7 @@ async def check_status_command(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.message.reply_text("🔍 Checking your alerts now...")
 
     try:
-        await asyncio.to_thread(check_alerts_fn, chat_id)
+        await asyncio.to_thread(check_alerts_fn, chat_id, True)
         await update.message.reply_text("✅ Check complete. Use /myalerts to see the latest status.")
     except Exception as exc:
         logger.exception("Manual check failed for chat %s: %s", chat_id, exc)
@@ -582,6 +836,18 @@ def _fetch_user_alerts(chat_id: str):
             .where(alerts.c.telegram_chat_id == chat_id)
             .order_by(alerts.c.id.asc())
         ).fetchall()
+
+
+def _fetch_single_alert(alert_id: int, chat_id: str):
+    with engine.connect() as conn:
+        return conn.execute(
+            select(alerts).where(
+                and_(
+                    alerts.c.id == alert_id,
+                    alerts.c.telegram_chat_id == str(chat_id),
+                )
+            )
+        ).first()
 
 
 async def my_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -788,24 +1054,103 @@ async def recv_alert_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         return ALERT_ON
 
     context.user_data["alert_on"] = ALERT_ON_MAPPING[choice]
+    context.user_data["alert_on_label"] = choice
 
-    d = context.user_data
+    await update.message.reply_text(
+        "⏱️ Choose how often to check this alert:\n"
+        "<i>Pick a preset below, tap <b>✏️ Custom</b>, or type a value like "
+        "<code>2</code>, <code>15</code>, or <code>2h</code>.</i>",
+        parse_mode="HTML",
+        reply_markup=_build_add_interval_keyboard(),
+    )
+    return CHECK_INTERVAL
+
+
+def _build_confirm_summary(d: dict) -> str:
     class_list = d.get("class_codes", [])
     classes_str = ", ".join(class_list)
     count_note = f" ({len(class_list)} alerts)" if len(class_list) > 1 else ""
+    interval_str = format_interval(d.get("check_interval_minutes"))
+    alert_label = d.get("alert_on_label") or d.get("alert_on", "AVAILABLE")
 
-    summary = (
+    return (
         "📝 <b>Alert summary:</b>\n\n"
         f"Train    : {html.escape(d['train_number'])}\n"
         f"From     : {html.escape(d['from_station'])}\n"
         f"To       : {html.escape(d['to_station'])}\n"
         f"Date     : {html.escape(d['journey_date'])}\n"
         f"Class(es): <b>{html.escape(classes_str)}</b>{count_note}\n"
-        f"Alert On : {html.escape(choice)}\n\n"
+        f"Alert On : {html.escape(alert_label)}\n"
+        f"Interval : Every <b>{interval_str}</b>\n\n"
         "Confirm? (Yes / No)"
     )
+
+
+async def recv_interval_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handle preset or custom button taps during /addalert."""
+    query = update.callback_query
+    if not query or not query.data:
+        return CHECK_INTERVAL
+
+    val = query.data.split(":", 1)[1]
+    if val == "custom":
+        await query.answer()
+        try:
+            await query.edit_message_text(
+                "✏️ Enter your custom check interval in minutes (<b>1–1440</b>), "
+                "e.g. <code>2</code>, <code>15</code>, <code>45m</code>, or <code>2h</code>:",
+                parse_mode="HTML",
+            )
+        except Exception:
+            await query.message.reply_text(
+                "✏️ Enter custom check interval (1–1440 minutes, e.g. <code>2</code>, <code>15</code>, or <code>2h</code>):",
+                parse_mode="HTML",
+            )
+        return CHECK_INTERVAL
+
+    try:
+        minutes = int(val)
+        if not (MIN_INTERVAL_MINUTES <= minutes <= MAX_INTERVAL_MINUTES):
+            raise ValueError
+    except ValueError:
+        await query.answer("Invalid interval.", show_alert=True)
+        return CHECK_INTERVAL
+
+    context.user_data["check_interval_minutes"] = minutes
+    await query.answer(f"Set to every {format_interval(minutes)}")
+
+    try:
+        await query.edit_message_text(
+            f"✅ Check interval: <b>Every {format_interval(minutes)}</b>",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    await query.message.reply_text(
+        _build_confirm_summary(context.user_data),
+        parse_mode="HTML",
+        reply_markup=ReplyKeyboardMarkup(
+            [["Yes", "No"]], one_time_keyboard=True, resize_keyboard=True
+        ),
+    )
+    return CONFIRM
+
+
+async def recv_interval_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handle typed custom interval values during /addalert."""
+    try:
+        minutes = parse_interval_minutes(update.message.text)
+    except ValueError as exc:
+        await update.message.reply_text(
+            f"⚠️ {html.escape(str(exc))}. Please try again (or tap a preset above):",
+            parse_mode="HTML",
+        )
+        return CHECK_INTERVAL
+
+    context.user_data["check_interval_minutes"] = minutes
     await update.message.reply_text(
-        summary,
+        _build_confirm_summary(context.user_data),
         parse_mode="HTML",
         reply_markup=ReplyKeyboardMarkup(
             [["Yes", "No"]], one_time_keyboard=True, resize_keyboard=True
@@ -821,12 +1166,13 @@ async def recv_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
             saved_classes, skipped_classes = await asyncio.to_thread(
                 _save_alerts, dict(context.user_data), str(update.effective_chat.id)
             )
+            interval_str = format_interval(context.user_data.get("check_interval_minutes"))
             parts = []
             if saved_classes:
                 noun = "alert" if len(saved_classes) == 1 else "alerts"
                 parts.append(
                     f"✅ Saved {len(saved_classes)} {noun} "
-                    f"(<b>{html.escape(', '.join(saved_classes))}</b>)! "
+                    f"(<b>{html.escape(', '.join(saved_classes))}</b>, checking every <b>{interval_str}</b>)! "
                     "I'll notify you as soon as a matching seat opens."
                 )
             if skipped_classes:
@@ -865,6 +1211,7 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 def _save_alerts(data: dict, chat_id: str) -> Tuple[list[str], list[str]]:
     """Save one alert row per selected class, skipping exact duplicates."""
     class_codes: list[str] = data.get("class_codes") or [data["class_code"]]
+    interval_mins = int(data.get("check_interval_minutes") or DEFAULT_CHECK_INTERVAL_MINUTES)
     saved: list[str] = []
     skipped: list[str] = []
 
@@ -898,6 +1245,7 @@ def _save_alerts(data: dict, chat_id: str) -> Tuple[list[str], list[str]]:
                     is_paused=False,
                     snoozed_until=None,
                     alert_on=data.get("alert_on", "AVAILABLE"),
+                    check_interval_minutes=interval_mins,
                     last_checked_status=None,
                     last_checked_time=None,
                 )
@@ -953,7 +1301,7 @@ async def delete_alert(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 # ── App builder ───────────────────────────────────────────────────────────────
 def build_application(
-    check_alerts_fn: Optional[Callable[[Optional[str]], None]] = None,
+    check_alerts_fn: Optional[Callable[..., None]] = None,
 ) -> Application:
     app = (
         Application.builder()
@@ -968,7 +1316,7 @@ def build_application(
     if check_alerts_fn is not None:
         app.bot_data["check_alerts_fn"] = check_alerts_fn
 
-    conv_handler = ConversationHandler(
+    add_conv_handler = ConversationHandler(
         entry_points=[CommandHandler("addalert", add_alert_start)],
         states={
             TRAIN_NUMBER: [MessageHandler(filters.TEXT & ~filters.COMMAND, recv_train_number)],
@@ -980,9 +1328,27 @@ def build_application(
                 MessageHandler(filters.TEXT & ~filters.COMMAND, recv_class_text),
             ],
             ALERT_ON: [MessageHandler(filters.TEXT & ~filters.COMMAND, recv_alert_on)],
+            CHECK_INTERVAL: [
+                CallbackQueryHandler(recv_interval_callback, pattern=r"^add_intv:"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, recv_interval_text),
+            ],
             CONFIRM: [MessageHandler(filters.TEXT & ~filters.COMMAND, recv_confirm)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
+    )
+
+    edit_interval_conv = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(edit_interval_custom_start, pattern=r"^edit_intv_custom:\d+$")
+        ],
+        states={
+            EDIT_INTERVAL_CUSTOM: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, edit_interval_custom_save)
+            ],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+        conversation_timeout=180,
+        allow_reentry=True,
     )
 
     async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -997,11 +1363,15 @@ def build_application(
     app.add_handler(CommandHandler("myalerts", my_alerts))
     app.add_handler(CommandHandler("deletealert", delete_alert))
     app.add_handler(CommandHandler("checkstatus", check_status_command))
-    app.add_handler(conv_handler)
+    app.add_handler(add_conv_handler)
+    app.add_handler(edit_interval_conv)
     app.add_handler(CallbackQueryHandler(handle_stop_callback, pattern=r"^stop_\d+$"))
     app.add_handler(CallbackQueryHandler(handle_snooze_callback, pattern=r"^snooze_\d+$"))
     app.add_handler(
-        CallbackQueryHandler(handle_myalerts_action, pattern=r"^alert_(pause|del)_\d+$")
+        CallbackQueryHandler(
+            handle_myalerts_action,
+            pattern=r"^(alert_(pause|del|intv)_\d+|edit_intv_set:\d+:\d+|edit_intv_back)$",
+        )
     )
     app.add_error_handler(on_error)
     return app

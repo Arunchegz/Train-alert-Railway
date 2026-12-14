@@ -14,6 +14,9 @@ from sqlalchemy import (
 logger = logging.getLogger("train-alert.models")
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///alerts.db")
+DEFAULT_CHECK_INTERVAL_MINUTES = max(
+    1, min(1440, int(os.environ.get("CHECK_INTERVAL_MINUTES", "5")))
+)
 
 # Railway provides postgres://, but SQLAlchemy 2.x requires postgresql://
 if DATABASE_URL.startswith("postgres://"):
@@ -43,6 +46,12 @@ alerts = Table(
     Column("is_paused", Boolean, default=False, nullable=False),
     Column("snoozed_until", String, nullable=True),
     Column("alert_on", String, default="AVAILABLE", nullable=False),
+    Column(
+        "check_interval_minutes",
+        Integer,
+        default=DEFAULT_CHECK_INTERVAL_MINUTES,
+        nullable=False,
+    ),
     Column("last_checked_status", String, nullable=True),
     Column("last_checked_time", String, nullable=True),
 )
@@ -70,6 +79,10 @@ def init_db() -> None:
             ("is_paused", "ALTER TABLE alerts ADD COLUMN is_paused BOOLEAN DEFAULT FALSE"),
             ("snoozed_until", "ALTER TABLE alerts ADD COLUMN snoozed_until VARCHAR"),
             ("alert_on", "ALTER TABLE alerts ADD COLUMN alert_on VARCHAR DEFAULT 'AVAILABLE'"),
+            (
+                "check_interval_minutes",
+                f"ALTER TABLE alerts ADD COLUMN check_interval_minutes INTEGER DEFAULT {DEFAULT_CHECK_INTERVAL_MINUTES}",
+            ),
             ("last_checked_status", "ALTER TABLE alerts ADD COLUMN last_checked_status VARCHAR"),
             ("last_checked_time", "ALTER TABLE alerts ADD COLUMN last_checked_time VARCHAR"),
         ]
@@ -79,6 +92,13 @@ def init_db() -> None:
                 conn.execute(text(ddl))
                 logger.info("Database migration: added column '%s'", col_name)
 
-        # Backfill NULL booleans on legacy rows so IS FALSE filters always match
+        # Backfill NULLs on legacy rows so filters and interval math always work reliably
         conn.execute(text("UPDATE alerts SET is_buzzing = FALSE WHERE is_buzzing IS NULL"))
         conn.execute(text("UPDATE alerts SET is_paused = FALSE WHERE is_paused IS NULL"))
+        conn.execute(
+            text(
+                "UPDATE alerts SET check_interval_minutes = :default_mins "
+                "WHERE check_interval_minutes IS NULL OR check_interval_minutes < 1"
+            ),
+            {"default_mins": DEFAULT_CHECK_INTERVAL_MINUTES},
+        )

@@ -14,16 +14,19 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import and_, delete, insert, select, update
 from telegram import Update
 
-from models import alerts, engine, init_db
+from models import DEFAULT_CHECK_INTERVAL_MINUTES, alerts, engine, init_db
 from railway import IST, get_status, now_ist, parse_journey_date, today_ist
 from scheduler import scheduler
 from telegram_bot import (
     BOT_TOKEN,
+    MAX_INTERVAL_MINUTES,
+    MIN_INTERVAL_MINUTES,
     SNOOZE_MINUTES,
     STATION_RE,
     WEBHOOK_URL,
     build_application,
     parse_class_list,
+    parse_iso_ist,
     parse_snooze_until,
     send_alert,
     send_buzz_message,
@@ -33,9 +36,11 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("train-alert")
 
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "")
-CHECK_INTERVAL_MINUTES = int(os.environ.get("CHECK_INTERVAL_MINUTES", "4"))
 BUZZ_INTERVAL_SECONDS = int(os.environ.get("BUZZ_INTERVAL_SECONDS", "15"))
 TEST_CHECK_SECRET = os.environ.get("TEST_CHECK_SECRET", "")
+
+# Grace window prevents scheduler jitter (e.g. 59.8s elapsed) from skipping a 1-min alert
+INTERVAL_GRACE_SECONDS = 15
 
 # Use explicit WEBHOOK_SECRET if provided, else derive a deterministic token from BOT_TOKEN
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or (
@@ -54,7 +59,7 @@ NO_AVAILABILITY_STATUSES = {
 }
 
 
-# ── Shared status matching ────────────────────────────────────────────────────
+# ── Shared status & due-check helpers ─────────────────────────────────────────
 def is_bookable_match(status: str, alert_on: str) -> bool:
     """Return True if status is bookable and satisfies the user's alert_on rule."""
     clean = str(status).strip().upper()
@@ -70,6 +75,20 @@ def is_bookable_match(status: str, alert_on: str) -> bool:
     if rule == "WL":
         return True
     return False
+
+
+def is_alert_due(row, current_time) -> bool:
+    """Return True if enough time has elapsed since row.last_checked_time."""
+    last_dt = parse_iso_ist(getattr(row, "last_checked_time", None))
+    if last_dt is None:
+        return True
+
+    interval_mins = max(
+        MIN_INTERVAL_MINUTES,
+        int(getattr(row, "check_interval_minutes", None) or DEFAULT_CHECK_INTERVAL_MINUTES),
+    )
+    elapsed_seconds = (current_time - last_dt).total_seconds()
+    return elapsed_seconds >= (interval_mins * 60 - INTERVAL_GRACE_SECONDS)
 
 
 # ── Scheduler event listeners ─────────────────────────────────────────────────
@@ -265,12 +284,14 @@ def buzz_alert(alert_id: int) -> None:
     )
 
 
-# ── Alert checker ─────────────────────────────────────────────────────────────
-def check_alerts(chat_id: Optional[str] = None) -> None:
-    """Check all active (unpaused, unsnoozed) alerts, optionally scoped to chat_id."""
+# ── Alert checker (1-minute tick respecting per-alert intervals) ──────────────
+def check_alerts(chat_id: Optional[str] = None, force: bool = False) -> None:
+    """
+    Evaluate alerts that are active (unpaused, unsnoozed) and due based on each
+    alert's check_interval_minutes. Pass force=True to bypass per-alert intervals.
+    """
     scope = f"chat_id={chat_id}" if chat_id else "all"
     current_time = now_ist()
-    logger.info("Checking alerts (%s) at %s", scope, current_time.strftime("%Y-%m-%d %H:%M:%S %Z"))
 
     try:
         stmt = select(alerts)
@@ -282,24 +303,25 @@ def check_alerts(chat_id: Optional[str] = None) -> None:
         logger.error("DB unavailable during alert check, skipping: %s", exc)
         return
 
-    logger.info("Found %d alert(s) to evaluate (%s)", len(rows), scope)
+    checked_count = 0
 
     for row in rows:
         if getattr(row, "is_paused", False):
-            logger.info("Alert %s is paused; skipping", row.id)
             continue
 
         snooze_dt = parse_snooze_until(getattr(row, "snoozed_until", None))
         if snooze_dt:
             if snooze_dt > current_time:
-                logger.info("Alert %s snoozed until %s; skipping", row.id, row.snoozed_until)
                 continue
             _clear_expired_snooze(row.id)
 
         if row.is_buzzing:
-            logger.info("Alert %s already buzzing; skipping", row.id)
             continue
 
+        if not force and not is_alert_due(row, current_time):
+            continue
+
+        checked_count += 1
         try:
             status, err = get_status(
                 row.train_number,
@@ -317,10 +339,11 @@ def check_alerts(chat_id: Optional[str] = None) -> None:
 
             _update_last_check(row.id, status)
             logger.info(
-                "Alert %s | Train=%s Class=%s Status=%s",
+                "Alert %s | Train=%s Class=%s Interval=%sm Status=%s",
                 row.id,
                 row.train_number,
                 row.class_code,
+                getattr(row, "check_interval_minutes", DEFAULT_CHECK_INTERVAL_MINUTES),
                 status,
             )
 
@@ -370,6 +393,16 @@ def check_alerts(chat_id: Optional[str] = None) -> None:
 
         except Exception as exc:
             logger.exception("Error checking alert %s: %s", row.id, exc)
+
+    if checked_count or force:
+        logger.info(
+            "Check cycle (%s, force=%s) checked %d/%d alert(s) at %s",
+            scope,
+            force,
+            checked_count,
+            len(rows),
+            current_time.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        )
 
 
 # ── Auth helper ───────────────────────────────────────────────────────────────
@@ -438,10 +471,11 @@ async def lifespan(app: FastAPI):
     else:
         logger.warning("BOT_TOKEN or WEBHOOK_URL missing — Telegram bot disabled")
 
+    # 1-minute scheduler tick evaluates only alerts whose individual interval is due
     scheduler.add_job(
         check_alerts,
         "interval",
-        minutes=CHECK_INTERVAL_MINUTES,
+        minutes=1,
         id="train_alert_checker",
         replace_existing=True,
         max_instances=1,
@@ -461,7 +495,7 @@ async def lifespan(app: FastAPI):
     scheduler.add_listener(on_scheduler_error, EVENT_JOB_ERROR)
     scheduler.add_listener(on_scheduler_missed, EVENT_JOB_MISSED)
     scheduler.start()
-    logger.info("Scheduler started")
+    logger.info("Scheduler started (1-minute per-alert dispatch tick)")
 
     yield
 
@@ -533,11 +567,13 @@ async def add_alert_web(
     class_code: str = Form(...),
     telegram_chat_id: str = Form(...),
     alert_on: str = Form("AVAILABLE"),
+    check_interval_minutes: int = Form(DEFAULT_CHECK_INTERVAL_MINUTES),
     x_secret: str = Header(default=""),
 ):
     """
     Create one or more alerts via HTTP.
     class_code accepts a single class (e.g. '3A'), comma-separated ('SL,3A,3E'), or 'ALL'.
+    check_interval_minutes accepts 1 to 1440 (default from CHECK_INTERVAL_MINUTES env var).
     """
     _verify_admin_secret(x_secret)
 
@@ -557,6 +593,11 @@ async def add_alert_web(
         raise HTTPException(status_code=422, detail="Invalid telegram_chat_id")
     if clean_rule not in {"AVAILABLE", "RAC", "WL"}:
         raise HTTPException(status_code=422, detail="Invalid alert_on value")
+    if not (MIN_INTERVAL_MINUTES <= check_interval_minutes <= MAX_INTERVAL_MINUTES):
+        raise HTTPException(
+            status_code=422,
+            detail=f"check_interval_minutes must be between {MIN_INTERVAL_MINUTES} and {MAX_INTERVAL_MINUTES}",
+        )
 
     try:
         selected_classes = parse_class_list(class_code)
@@ -607,6 +648,7 @@ async def add_alert_web(
                         is_paused=False,
                         snoozed_until=None,
                         alert_on=clean_rule,
+                        check_interval_minutes=check_interval_minutes,
                         last_checked_status=None,
                         last_checked_time=None,
                     )
@@ -619,11 +661,12 @@ async def add_alert_web(
         "success": True,
         "saved_classes": saved,
         "skipped_duplicates": skipped,
+        "check_interval_minutes": check_interval_minutes,
     }
 
 
 @app.post("/test-check")
 async def test_check(x_secret: str = Header(default="")):
     _verify_admin_secret(x_secret)
-    await asyncio.to_thread(check_alerts)
+    await asyncio.to_thread(check_alerts, None, True)
     return {"success": True, "message": "Manual check complete"}
