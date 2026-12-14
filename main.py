@@ -1,29 +1,48 @@
 import asyncio
+import hashlib
+import html
 import logging
 import os
-import time
+import secrets
 from contextlib import asynccontextmanager
-from datetime import datetime, date
+from typing import Optional
 
-from fastapi import FastAPI, Form, Request, Header, HTTPException
+from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED
+from fastapi import FastAPI, Form, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import insert, select, update, delete, and_
+from sqlalchemy import and_, delete, insert, select, update
 from telegram import Update
-from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED
 
-from models import engine, alerts, init_db
-from railway import get_status, get_last_error
-from telegram_bot import send_alert, send_buzz_message, stop_buzzer, build_application, BOT_TOKEN, WEBHOOK_URL
+from models import alerts, engine, init_db
+from railway import IST, get_status, now_ist, parse_journey_date, today_ist
 from scheduler import scheduler
+from telegram_bot import (
+    BOT_TOKEN,
+    SNOOZE_MINUTES,
+    STATION_RE,
+    WEBHOOK_URL,
+    build_application,
+    parse_class_list,
+    parse_snooze_until,
+    send_alert,
+    send_buzz_message,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("train-alert")
 
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "")
 CHECK_INTERVAL_MINUTES = int(os.environ.get("CHECK_INTERVAL_MINUTES", "4"))
-# Fix #4: secret key for /test-check endpoint
+BUZZ_INTERVAL_SECONDS = int(os.environ.get("BUZZ_INTERVAL_SECONDS", "15"))
 TEST_CHECK_SECRET = os.environ.get("TEST_CHECK_SECRET", "")
+
+# Use explicit WEBHOOK_SECRET if provided, else derive a deterministic token from BOT_TOKEN
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or (
+    hashlib.sha256(f"tg-webhook:{BOT_TOKEN}".encode()).hexdigest()[:32]
+    if BOT_TOKEN
+    else ""
+)
 
 NO_AVAILABILITY_STATUSES = {
     "REGRET",
@@ -35,122 +54,188 @@ NO_AVAILABILITY_STATUSES = {
 }
 
 
-# ── Scheduler crash listener1 ──────────────────────────────────────────────────
-def on_scheduler_error(event):
-    job_id = event.job_id
-    exc = event.exception
-    logger.error(f"Scheduler job '{job_id}' crashed: {exc}")
+# ── Shared status matching ────────────────────────────────────────────────────
+def is_bookable_match(status: str, alert_on: str) -> bool:
+    """Return True if status is bookable and satisfies the user's alert_on rule."""
+    clean = str(status).strip().upper()
+    # Trailing '#' indicates future availability shown before booking opens
+    if clean.endswith("#") or clean in NO_AVAILABILITY_STATUSES:
+        return False
+
+    rule = (alert_on or "AVAILABLE").upper()
+    if rule == "AVAILABLE":
+        return clean.startswith(("AVAILABLE", "AVBL", "CURR_AVBL"))
+    if rule == "RAC":
+        return clean.startswith(("AVAILABLE", "AVBL", "CURR_AVBL", "RAC"))
+    if rule == "WL":
+        return True
+    return False
+
+
+# ── Scheduler event listeners ─────────────────────────────────────────────────
+def on_scheduler_error(event) -> None:
+    job_id = str(event.job_id)
+    exc_text = str(event.exception)
+    logger.error("Scheduler job '%s' crashed: %s", job_id, exc_text)
     if ADMIN_CHAT_ID:
         send_alert(
             ADMIN_CHAT_ID,
-            f"⚠️ *Scheduler Job Crashed!*\n\n"
-            f"Job: `{job_id}`\n"
-            f"Error: `{exc}`\n\n"
-            f"The job will resume at its next scheduled interval.",
+            "⚠️ <b>Scheduler Job Crashed!</b>\n\n"
+            f"Job: <code>{html.escape(job_id)}</code>\n"
+            f"Error: <code>{html.escape(exc_text[:300])}</code>\n\n"
+            "The job will resume at its next scheduled interval.",
         )
-    else:
-        logger.warning("ADMIN_CHAT_ID not set — cannot send crash notification")
 
 
-def on_scheduler_missed(event):
-    job_id = event.job_id
-    scheduled_time = event.scheduled_run_time
-    logger.warning(f"Scheduler job '{job_id}' missed its run at {scheduled_time}")
+def on_scheduler_missed(event) -> None:
+    job_id = str(event.job_id)
+    scheduled_time = str(event.scheduled_run_time)
+    logger.warning("Scheduler job '%s' missed its run at %s", job_id, scheduled_time)
     if ADMIN_CHAT_ID:
         send_alert(
             ADMIN_CHAT_ID,
-            f"⏰ *Scheduler Job Missed!*\n\n"
-            f"Job: `{job_id}`\n"
-            f"Was due at: `{scheduled_time}`\n\n"
-            f"This usually means the server was overloaded or restarting.",
+            "⏰ <b>Scheduler Job Missed!</b>\n\n"
+            f"Job: <code>{html.escape(job_id)}</code>\n"
+            f"Was due at: <code>{html.escape(scheduled_time)}</code>\n\n"
+            "This usually means the server was overloaded or restarting.",
         )
+
+
+# ── DB helpers ────────────────────────────────────────────────────────────────
+def _update_last_check(alert_id: int, status: str) -> None:
+    """Persist last_checked_status and ISO IST timestamp."""
+    try:
+        time_str = now_ist().isoformat(timespec="seconds")
+        with engine.begin() as conn:
+            conn.execute(
+                update(alerts)
+                .where(alerts.c.id == alert_id)
+                .values(last_checked_status=status, last_checked_time=time_str)
+            )
+    except Exception as exc:
+        logger.error("Failed to update last check info for alert %s: %s", alert_id, exc)
+
+
+def _clear_expired_snooze(alert_id: int) -> None:
+    """Clear snoozed_until once the snooze window has passed."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                update(alerts)
+                .where(alerts.c.id == alert_id)
+                .values(snoozed_until=None)
+            )
+    except Exception as exc:
+        logger.error("Failed to clear expired snooze for alert %s: %s", alert_id, exc)
+
+
+def reset_stale_buzzers() -> None:
+    """Reset any is_buzzing flags left behind by a restart or redeploy."""
+    try:
+        with engine.begin() as conn:
+            result = conn.execute(
+                update(alerts)
+                .where(alerts.c.is_buzzing.is_(True))
+                .values(is_buzzing=False)
+            )
+            if result.rowcount:
+                logger.info("Reset %d stale buzzing alert(s) on startup", result.rowcount)
+    except Exception as exc:
+        logger.error("Failed to reset stale buzzers: %s", exc)
 
 
 # ── Alert expiry ──────────────────────────────────────────────────────────────
-def purge_expired_alerts():
-    """Delete alerts whose journey date has already passed."""
-    today = date.today()
-    expired = []
+def purge_expired_alerts() -> None:
+    """Delete alerts whose journey date has already passed in IST."""
+    today = today_ist()
+    expired_ids = []
 
     try:
         with engine.connect() as conn:
-            rows = conn.execute(select(alerts)).fetchall()
-    except Exception as e:
-        logger.error(f"DB unavailable during purge, skipping: {e}")
+            rows = conn.execute(select(alerts.c.id, alerts.c.journey_date)).fetchall()
+    except Exception as exc:
+        logger.error("DB unavailable during purge, skipping: %s", exc)
         return
 
     for row in rows:
         try:
-            journey = datetime.strptime(row.journey_date, "%d-%m-%Y").date()
-            if journey < today:
-                expired.append(row.id)
+            if parse_journey_date(row.journey_date) < today:
+                expired_ids.append(row.id)
         except ValueError:
-            logger.warning(f"Could not parse date for alert {row.id}: {row.journey_date}")
+            logger.warning("Could not parse date for alert %s: %r", row.id, row.journey_date)
 
-    if expired:
-        with engine.connect() as conn:
-            conn.execute(
-                update(alerts)
-                .where(alerts.c.id.in_(expired))
-                .values(is_buzzing=False)
-            )
-            conn.execute(delete(alerts).where(alerts.c.id.in_(expired)))
-            conn.commit()
-        logger.info(f"Purged {len(expired)} expired alert(s): IDs {expired}")
-    else:
+    if not expired_ids:
         logger.info("No expired alerts to purge")
+        return
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(delete(alerts).where(alerts.c.id.in_(expired_ids)))
+        for aid in expired_ids:
+            try:
+                scheduler.remove_job(f"buzz_{aid}")
+            except Exception:
+                pass
+        logger.info("Purged %d expired alert(s): %s", len(expired_ids), expired_ids)
+    except Exception as exc:
+        logger.error("Failed to purge expired alerts: %s", exc)
 
 
-# ── Buzz job (runs every 5 s per active alert) ────────────────────────────────
-def buzz_alert(alert_id: int, chat_id: str, train_number: str,
-               from_station: str, to_station: str, journey_date: str,
-               class_code: str):
+# ── Buzz job ──────────────────────────────────────────────────────────────────
+def buzz_alert(alert_id: int) -> None:
     """
-    Called every 5 seconds while a seat is available.
-    Re-checks availability; stops automatically if seats disappear.
+    Periodically re-check an actively buzzing alert.
+    Stops buzzing if the alert was deleted, paused, snoozed, stopped, or no longer matches.
     """
     try:
         with engine.connect() as conn:
-            row = conn.execute(
-                select(alerts).where(alerts.c.id == alert_id)
-            ).first()
-
-            if not row or not row.is_buzzing:
-                try:
-                    scheduler.remove_job(f"buzz_{alert_id}")
-                except Exception:
-                    pass
-                return
-    except Exception as e:
-        logger.error(f"Error checking DB state for alert {alert_id}: {e}")
+            row = conn.execute(select(alerts).where(alerts.c.id == alert_id)).first()
+    except Exception as exc:
+        logger.error("Error checking DB state for alert %s: %s", alert_id, exc)
         return
 
-    try:
-        status = get_status(train_number, from_station, to_station, journey_date, class_code)
-    except Exception as e:
-        logger.error(f"Buzz re-check error for alert {alert_id}: {e}")
+    snooze_dt = parse_snooze_until(getattr(row, "snoozed_until", None)) if row else None
+    is_snoozed = bool(snooze_dt and snooze_dt > now_ist())
+
+    if not row or not row.is_buzzing or getattr(row, "is_paused", False) or is_snoozed:
+        try:
+            scheduler.remove_job(f"buzz_{alert_id}")
+        except Exception:
+            pass
         return
+
+    status, err = get_status(
+        row.train_number,
+        row.from_station,
+        row.to_station,
+        row.journey_date,
+        row.class_code,
+    )
 
     if status is None:
-        logger.warning(f"Network error for alert {alert_id}, skipping notification.")
+        logger.warning(
+            "Buzz re-check skipped for alert %s (%s)", alert_id, err or "NETWORK_ERROR"
+        )
         return
 
-    status = str(status).strip().upper()
+    _update_last_check(alert_id, status)
 
-    # A trailing # means availability is shown before booking opens (e.g. AVAILABLE-0042#).
-    if status.endswith("#") or status in NO_AVAILABILITY_STATUSES:
-        logger.info(f"Non-bookable status for alert {alert_id}, stopping buzzer (status={status})")
-
+    if not is_bookable_match(status, row.alert_on):
+        logger.info(
+            "Alert %s no longer matches rule=%s (status=%s); stopping buzzer",
+            alert_id,
+            row.alert_on,
+            status,
+        )
         try:
-            with engine.connect() as conn:
+            with engine.begin() as conn:
                 conn.execute(
                     update(alerts)
                     .where(alerts.c.id == alert_id)
                     .values(is_buzzing=False)
                 )
-                conn.commit()
-        except Exception as e:
-            logger.error(f"Failed to update DB for alert {alert_id}: {e}")
+        except Exception as exc:
+            logger.error("Failed to reset is_buzzing for alert %s: %s", alert_id, exc)
 
         try:
             scheduler.remove_job(f"buzz_{alert_id}")
@@ -158,212 +243,181 @@ def buzz_alert(alert_id: int, chat_id: str, train_number: str,
             pass
 
         send_alert(
-            chat_id,
-            f"😔 *Seats no longer available*\n\n"
-            f"Train: {train_number} | {from_station} → {to_station}\n"
-            f"Class: {class_code} | Status: {status}\n\n"
-            f"I'll keep watching and alert you again if they open up.",
+            row.telegram_chat_id,
+            "😔 <b>Seats no longer match your alert</b>\n\n"
+            f"Train: {html.escape(row.train_number)} | "
+            f"{html.escape(row.from_station)} → {html.escape(row.to_station)}\n"
+            f"Class: {html.escape(row.class_code)} | Status: <code>{html.escape(status)}</code>\n\n"
+            "I'll keep watching and alert you again if they open up.",
         )
         return
 
-    logger.info(f"Buzzing alert {alert_id} (status={status})")
+    logger.info("Buzzing alert %s (status=%s)", alert_id, status)
     send_buzz_message(
-        chat_id,
+        row.telegram_chat_id,
         alert_id,
-        f"🔔 *SEATS AVAILABLE — BOOK NOW!*\n\n"
-        f"Train: *{train_number}*\n"
-        f"Route: {from_station} → {to_station}\n"
-        f"Date: {journey_date} | Class: {class_code}\n"
-        f"Status: `{status}`\n\n"
-        f"_Tap_ 🛑 *Stop Alert* _once you've booked._",
+        "🔔 <b>SEATS AVAILABLE — BOOK NOW!</b>\n\n"
+        f"Train: <b>{html.escape(row.train_number)}</b>\n"
+        f"Route: {html.escape(row.from_station)} → {html.escape(row.to_station)}\n"
+        f"Date: {html.escape(row.journey_date)} | Class: <b>{html.escape(row.class_code)}</b>\n"
+        f"Status: <code>{html.escape(status)}</code>\n\n"
+        f"<i>Tap</i> 💤 <b>Snooze {SNOOZE_MINUTES}m</b> <i>or</i> 🛑 <b>Stop Alert</b> <i>once you've booked.</i>",
     )
 
 
 # ── Alert checker ─────────────────────────────────────────────────────────────
-def check_alerts():
-    logger.info("=" * 50)
-    logger.info(f"Checking alerts at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    logger.info("=" * 50)
+def check_alerts(chat_id: Optional[str] = None) -> None:
+    """Check all active (unpaused, unsnoozed) alerts, optionally scoped to chat_id."""
+    scope = f"chat_id={chat_id}" if chat_id else "all"
+    current_time = now_ist()
+    logger.info("Checking alerts (%s) at %s", scope, current_time.strftime("%Y-%m-%d %H:%M:%S %Z"))
 
     try:
+        stmt = select(alerts)
+        if chat_id is not None:
+            stmt = stmt.where(alerts.c.telegram_chat_id == str(chat_id))
         with engine.connect() as conn:
-            rows = conn.execute(select(alerts)).fetchall()
-    except Exception as e:
-        logger.error(f"DB unavailable during alert check, skipping: {e}")
+            rows = conn.execute(stmt).fetchall()
+    except Exception as exc:
+        logger.error("DB unavailable during alert check, skipping: %s", exc)
         return
 
-    logger.info(f"Found {len(rows)} active alerts")
+    logger.info("Found %d alert(s) to evaluate (%s)", len(rows), scope)
 
     for row in rows:
-        logger.info(f"Checking alert ID {row.id}")
-
-        if row.notified:
-            logger.info("Already notified, skipping")
+        if getattr(row, "is_paused", False):
+            logger.info("Alert %s is paused; skipping", row.id)
             continue
 
+        snooze_dt = parse_snooze_until(getattr(row, "snoozed_until", None))
+        if snooze_dt:
+            if snooze_dt > current_time:
+                logger.info("Alert %s snoozed until %s; skipping", row.id, row.snoozed_until)
+                continue
+            _clear_expired_snooze(row.id)
+
         if row.is_buzzing:
-            logger.info("Buzzer already running, skipping")
+            logger.info("Alert %s already buzzing; skipping", row.id)
             continue
 
         try:
-            status = get_status(
+            status, err = get_status(
                 row.train_number,
                 row.from_station,
                 row.to_station,
                 row.journey_date,
                 row.class_code,
             )
-            logger.info(f"Train={row.train_number} Class={row.class_code} Status={status}")
 
             if status is None:
-                err = get_last_error() or "NETWORK_ERROR"
-                logger.warning(f"Check skipped for alert {row.id} ({err}), skipping.")
-                _update_last_check(row.id, err, datetime.now())
+                error_code = err or "NETWORK_ERROR"
+                logger.warning("Check skipped for alert %s (%s)", row.id, error_code)
+                _update_last_check(row.id, error_code)
                 continue
 
-            status = str(status).strip().upper()
-            _update_last_check(row.id, status, datetime.now())
+            _update_last_check(row.id, status)
+            logger.info(
+                "Alert %s | Train=%s Class=%s Status=%s",
+                row.id,
+                row.train_number,
+                row.class_code,
+                status,
+            )
 
-            # Ignore availability counts ending in #; booking has not started yet.
-            if status.endswith("#") or status in NO_AVAILABILITY_STATUSES:
-                logger.info(f"Non-bookable status for alert {row.id}: {status}")
+            if not is_bookable_match(status, row.alert_on):
                 continue
 
-            alert_on = row.alert_on if row.alert_on else "AVAILABLE"
-            should_trigger = False
-
-            if alert_on == "AVAILABLE":
-                if status.startswith("AVAILABLE") or status.startswith("AVBL") or status.startswith("CURR_AVBL"):
-                    should_trigger = True
-            elif alert_on == "RAC":
-                if (status.startswith("AVAILABLE") or status.startswith("AVBL") or
-                        status.startswith("CURR_AVBL") or status.startswith("RAC")):
-                    should_trigger = True
-            elif alert_on == "WL":
-                if status not in NO_AVAILABILITY_STATUSES:
-                    should_trigger = True
-
-            if not should_trigger:
-                logger.info(f"Condition not met for alert {row.id} (alert_on={alert_on}, status={status})")
-                continue
-
-            logger.info(f"Bookable status found for alert {row.id} — starting buzzer")
-
-            # Fix #6: atomic check-and-set to prevent double-spawn race condition
-            # Only update (and proceed) if is_buzzing is still False in DB
-            try:
-                with engine.connect() as conn:
-                    result = conn.execute(
-                        update(alerts)
-                        .where(and_(alerts.c.id == row.id, alerts.c.is_buzzing == False))
-                        .values(is_buzzing=True)
+            # Atomic claim: only start buzzing if not buzzing and not paused
+            with engine.begin() as conn:
+                result = conn.execute(
+                    update(alerts)
+                    .where(
+                        and_(
+                            alerts.c.id == row.id,
+                            alerts.c.is_buzzing.is_(False),
+                            alerts.c.is_paused.is_(False),
+                        )
                     )
-                    conn.commit()
-
+                    .values(is_buzzing=True, snoozed_until=None)
+                )
                 if result.rowcount == 0:
-                    # Another cycle already claimed this alert
-                    logger.info(f"Alert {row.id} already claimed by another cycle, skipping")
+                    logger.info("Alert %s already claimed or paused; skipping", row.id)
                     continue
-            except Exception as e:
-                logger.error(f"Failed to atomically set is_buzzing for alert {row.id}: {e}")
-                continue
 
             send_buzz_message(
                 row.telegram_chat_id,
                 row.id,
-                f"🔔 *SEATS AVAILABLE — BOOK NOW!*\n\n"
-                f"Train: *{row.train_number}*\n"
-                f"Route: {row.from_station} → {row.to_station}\n"
-                f"Date: {row.journey_date} | Class: {row.class_code}\n"
-                f"Status: `{status}`\n\n"
-                f"_You'll be notified every 5 seconds until you book or tap_ 🛑 *Stop Alert*.",
+                "🔔 <b>SEATS AVAILABLE — BOOK NOW!</b>\n\n"
+                f"Train: <b>{html.escape(row.train_number)}</b>\n"
+                f"Route: {html.escape(row.from_station)} → {html.escape(row.to_station)}\n"
+                f"Date: {html.escape(row.journey_date)} | Class: <b>{html.escape(row.class_code)}</b>\n"
+                f"Status: <code>{html.escape(status)}</code>\n\n"
+                f"<i>You'll be notified every {BUZZ_INTERVAL_SECONDS}s until you book, "
+                f"tap</i> 💤 <b>Snooze {SNOOZE_MINUTES}m</b><i>, or tap</i> 🛑 <b>Stop Alert</b>.",
             )
 
             scheduler.add_job(
                 buzz_alert,
                 "interval",
-                seconds=5,
+                seconds=BUZZ_INTERVAL_SECONDS,
                 id=f"buzz_{row.id}",
                 replace_existing=True,
-                kwargs={
-                    "alert_id": row.id,
-                    "chat_id": row.telegram_chat_id,
-                    "train_number": row.train_number,
-                    "from_station": row.from_station,
-                    "to_station": row.to_station,
-                    "journey_date": row.journey_date,
-                    "class_code": row.class_code,
-                },
+                max_instances=1,
+                coalesce=True,
+                kwargs={"alert_id": row.id},
             )
-            logger.info(f"Buzzer started for alert {row.id}")
+            logger.info("Buzzer started for alert %s", row.id)
 
-        except Exception as e:
-            logger.exception(f"Error checking alert {row.id}: {e}")
-
-
-def _update_last_check(alert_id: int, status: str, dt: datetime) -> None:
-    """Helper to update last_checked_status and last_checked_time in DB."""
-    try:
-        # Fix #8: store as ISO timestamp for consistency
-        time_str = dt.isoformat(timespec="seconds")
-        with engine.connect() as conn:
-            conn.execute(
-                update(alerts)
-                .where(alerts.c.id == alert_id)
-                .values(
-                    last_checked_status=status,
-                    last_checked_time=time_str,
-                )
-            )
-            conn.commit()
-    except Exception as e:
-        logger.error(f"Failed to update last check info for alert {alert_id}: {e}")
+        except Exception as exc:
+            logger.exception("Error checking alert %s: %s", row.id, exc)
 
 
-# ── FastAPI lifespan (fix #9: replaces deprecated @app.on_event) ──────────────
+# ── Auth helper ───────────────────────────────────────────────────────────────
+def _verify_admin_secret(x_secret: str) -> None:
+    """Fail-closed secret verification for administrative HTTP endpoints."""
+    if not TEST_CHECK_SECRET or not secrets.compare_digest(x_secret, TEST_CHECK_SECRET):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
+# ── FastAPI lifespan ──────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
     for attempt in range(15):
         try:
-            init_db()
-            logger.info("Database connected")
+            await asyncio.to_thread(init_db)
+            await asyncio.to_thread(reset_stale_buzzers)
+            logger.info("Database connected and ready")
             break
-        except Exception as e:
-            logger.warning(f"Database not ready ({attempt + 1}/15): {e}")
-            time.sleep(5)
+        except Exception as exc:
+            logger.warning("Database not ready (%d/15): %s", attempt + 1, exc)
+            await asyncio.sleep(5)
     else:
         logger.error("Database never became ready — proceeding anyway")
 
-    # Telegram is optional during web-server startup. A temporary Telegram API
-    # timeout must not prevent the website or scheduled train checks from starting.
-    _bot_app = build_application()
-    app.state.bot_app = _bot_app
+    bot_app = build_application(check_alerts_fn=check_alerts)
+    app.state.bot_app = bot_app
     app.state.bot_initialized = False
     app.state.bot_started = False
     app.state.bot_ready = False
     app.state.bot_retry_task = None
 
-    async def connect_telegram():
+    async def connect_telegram() -> None:
         retry_delay = 30
         while True:
             try:
                 if not app.state.bot_initialized:
-                    await _bot_app.initialize()
+                    await bot_app.initialize()
                     app.state.bot_initialized = True
                     logger.info("Telegram bot initialized")
 
                 if not app.state.bot_started:
-                    await _bot_app.start()
+                    await bot_app.start()
                     app.state.bot_started = True
                     logger.info("Telegram application started")
 
-                if not WEBHOOK_URL:
-                    logger.warning("WEBHOOK_URL not set — Telegram webhook cannot be enabled")
-                    return
-
-                await _bot_app.bot.set_webhook(
+                await bot_app.bot.set_webhook(
                     url=f"{WEBHOOK_URL.rstrip('/')}/webhook",
+                    secret_token=WEBHOOK_SECRET,
                     drop_pending_updates=False,
                 )
                 app.state.bot_ready = True
@@ -375,17 +429,14 @@ async def lifespan(app: FastAPI):
             except Exception:
                 app.state.bot_ready = False
                 logger.exception(
-                    "Telegram connection/setup failed; retrying in %s seconds",
-                    retry_delay,
+                    "Telegram setup failed; retrying in %s seconds", retry_delay
                 )
                 await asyncio.sleep(retry_delay)
 
     if BOT_TOKEN and WEBHOOK_URL:
         app.state.bot_retry_task = asyncio.create_task(connect_telegram())
     else:
-        logger.warning(
-            "BOT_TOKEN or WEBHOOK_URL is missing — Telegram bot will remain disabled"
-        )
+        logger.warning("BOT_TOKEN or WEBHOOK_URL missing — Telegram bot disabled")
 
     scheduler.add_job(
         check_alerts,
@@ -393,15 +444,19 @@ async def lifespan(app: FastAPI):
         minutes=CHECK_INTERVAL_MINUTES,
         id="train_alert_checker",
         replace_existing=True,
+        max_instances=1,
+        coalesce=True,
     )
-    # Fix #11: purge only via midnight cron, not inside check_alerts
     scheduler.add_job(
         purge_expired_alerts,
         "cron",
         hour=0,
-        minute=0,
+        minute=5,
+        timezone=IST,
         id="purge_expired_alerts",
         replace_existing=True,
+        max_instances=1,
+        coalesce=True,
     )
     scheduler.add_listener(on_scheduler_error, EVENT_JOB_ERROR)
     scheduler.add_listener(on_scheduler_missed, EVENT_JOB_MISSED)
@@ -410,7 +465,6 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Shutdown
     retry_task = app.state.bot_retry_task
     if retry_task:
         retry_task.cancel()
@@ -421,17 +475,17 @@ async def lifespan(app: FastAPI):
 
     if app.state.bot_started:
         try:
-            await _bot_app.stop()
+            await bot_app.stop()
         except Exception:
-            logger.exception("Error while stopping Telegram application")
+            logger.exception("Error stopping Telegram application")
 
     if app.state.bot_initialized:
         try:
-            await _bot_app.shutdown()
+            await bot_app.shutdown()
         except Exception:
-            logger.exception("Error while shutting down Telegram application")
+            logger.exception("Error shutting down Telegram application")
 
-    scheduler.shutdown()
+    scheduler.shutdown(wait=False)
     logger.info("Shutdown complete")
 
 
@@ -441,9 +495,18 @@ templates = Jinja2Templates(directory="templates")
 
 # ── Webhook endpoint ──────────────────────────────────────────────────────────
 @app.post("/webhook")
-async def webhook(request: Request):
+async def webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: str = Header(default=""),
+):
     if not getattr(request.app.state, "bot_ready", False):
         raise HTTPException(status_code=503, detail="Telegram bot is temporarily unavailable")
+
+    if not WEBHOOK_SECRET or not secrets.compare_digest(
+        x_telegram_bot_api_secret_token, WEBHOOK_SECRET
+    ):
+        raise HTTPException(status_code=403, detail="Invalid webhook secret")
+
     data = await request.json()
     tg_update = Update.de_json(data, request.app.state.bot_app.bot)
     await request.app.state.bot_app.process_update(tg_update)
@@ -462,43 +525,105 @@ def home(request: Request):
 
 
 @app.post("/add-alert")
-def add_alert_web(
+async def add_alert_web(
     train_number: str = Form(...),
     from_station: str = Form(...),
     to_station: str = Form(...),
     journey_date: str = Form(...),
     class_code: str = Form(...),
     telegram_chat_id: str = Form(...),
-    alert_on: str = Form("AVAILABLE"),  # Fix #5: expose alert_on in web form
+    alert_on: str = Form("AVAILABLE"),
+    x_secret: str = Header(default=""),
 ):
-    valid_alert_on = {"AVAILABLE", "RAC", "WL"}
-    if alert_on not in valid_alert_on:
-        alert_on = "AVAILABLE"
+    """
+    Create one or more alerts via HTTP.
+    class_code accepts a single class (e.g. '3A'), comma-separated ('SL,3A,3E'), or 'ALL'.
+    """
+    _verify_admin_secret(x_secret)
 
-    with engine.connect() as conn:
-        conn.execute(
-            insert(alerts).values(
-                train_number=train_number,
-                from_station=from_station.strip().upper(),
-                to_station=to_station.strip().upper(),
-                journey_date=journey_date,
-                class_code=class_code.strip().upper(),
-                telegram_chat_id=telegram_chat_id,
-                notified=False,
-                is_buzzing=False,
-                alert_on=alert_on,
-                last_checked_status=None,
-                last_checked_time=None,
-            )
-        )
-        conn.commit()
-    return {"success": True, "message": "Alert saved"}
+    clean_train = train_number.strip()
+    clean_from = from_station.strip().upper()
+    clean_to = to_station.strip().upper()
+    clean_chat = telegram_chat_id.strip()
+    clean_rule = alert_on.strip().upper()
+
+    if not (clean_train.isdigit() and 4 <= len(clean_train) <= 5):
+        raise HTTPException(status_code=422, detail="Invalid train_number")
+    if not STATION_RE.match(clean_from) or not STATION_RE.match(clean_to):
+        raise HTTPException(status_code=422, detail="Invalid station code")
+    if clean_from == clean_to:
+        raise HTTPException(status_code=422, detail="from_station and to_station must differ")
+    if not clean_chat.lstrip("-").isdigit():
+        raise HTTPException(status_code=422, detail="Invalid telegram_chat_id")
+    if clean_rule not in {"AVAILABLE", "RAC", "WL"}:
+        raise HTTPException(status_code=422, detail="Invalid alert_on value")
+
+    try:
+        selected_classes = parse_class_list(class_code)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    try:
+        parsed_date = parse_journey_date(journey_date)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid journey_date format")
+
+    if parsed_date < today_ist():
+        raise HTTPException(status_code=422, detail="journey_date cannot be in the past")
+
+    canonical_date = parsed_date.strftime("%d-%m-%Y")
+
+    def _insert():
+        saved = []
+        skipped = []
+        with engine.begin() as conn:
+            existing = {
+                row[0]
+                for row in conn.execute(
+                    select(alerts.c.class_code).where(
+                        and_(
+                            alerts.c.telegram_chat_id == clean_chat,
+                            alerts.c.train_number == clean_train,
+                            alerts.c.from_station == clean_from,
+                            alerts.c.to_station == clean_to,
+                            alerts.c.journey_date == canonical_date,
+                        )
+                    )
+                ).fetchall()
+            }
+            for cls_code in selected_classes:
+                if cls_code in existing:
+                    skipped.append(cls_code)
+                    continue
+                conn.execute(
+                    insert(alerts).values(
+                        train_number=clean_train,
+                        from_station=clean_from,
+                        to_station=clean_to,
+                        journey_date=canonical_date,
+                        class_code=cls_code,
+                        telegram_chat_id=clean_chat,
+                        is_buzzing=False,
+                        is_paused=False,
+                        snoozed_until=None,
+                        alert_on=clean_rule,
+                        last_checked_status=None,
+                        last_checked_time=None,
+                    )
+                )
+                saved.append(cls_code)
+        return saved, skipped
+
+    saved, skipped = await asyncio.to_thread(_insert)
+    return {
+        "success": True,
+        "saved_classes": saved,
+        "skipped_duplicates": skipped,
+    }
 
 
-@app.get("/test-check")
-def test_check(x_secret: str = Header(default="")):
-    # Fix #4: guard with secret key
-    if TEST_CHECK_SECRET and x_secret != TEST_CHECK_SECRET:
-        raise HTTPException(status_code=403, detail="Forbidden")
-    check_alerts()
-    return {"success": True, "message": "Manual check completed"}
+@app.post("/test-check")
+async def test_check(x_secret: str = Header(default="")):
+    _verify_admin_secret(x_secret)
+    await asyncio.to_thread(check_alerts)
+    return {"success": True, "message": "Manual check complete"}

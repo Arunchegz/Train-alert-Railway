@@ -1,18 +1,21 @@
+import logging
 import os
 from sqlalchemy import (
-    create_engine,
-    MetaData,
-    Table,
+    Boolean,
     Column,
     Integer,
+    MetaData,
     String,
-    Boolean,
+    Table,
+    create_engine,
     text,
 )
 
+logger = logging.getLogger("train-alert.models")
+
 DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///alerts.db")
 
-# Railway gives postgres:// but SQLAlchemy needs postgresql://
+# Railway provides postgres://, but SQLAlchemy 2.x requires postgresql://
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
@@ -30,48 +33,52 @@ alerts = Table(
     "alerts",
     metadata,
     Column("id", Integer, primary_key=True),
-    Column("train_number", String),
-    Column("from_station", String),
-    Column("to_station", String),
-    Column("journey_date", String),
-    Column("class_code", String),
-    Column("telegram_chat_id", String),
-    Column("notified", Boolean, default=False),
-    Column("is_buzzing", Boolean, default=False),
-    Column("alert_on", String, default="AVAILABLE"),
+    Column("train_number", String, nullable=False),
+    Column("from_station", String, nullable=False),
+    Column("to_station", String, nullable=False),
+    Column("journey_date", String, nullable=False),
+    Column("class_code", String, nullable=False),
+    Column("telegram_chat_id", String, nullable=False, index=True),
+    Column("is_buzzing", Boolean, default=False, nullable=False),
+    Column("is_paused", Boolean, default=False, nullable=False),
+    Column("snoozed_until", String, nullable=True),
+    Column("alert_on", String, default="AVAILABLE", nullable=False),
     Column("last_checked_status", String, nullable=True),
     Column("last_checked_time", String, nullable=True),
 )
 
 
-def init_db():
-    """Create tables if they don't exist and run auto-migrations."""
+def init_db() -> None:
+    """Create tables if missing and apply idempotent column migrations."""
     metadata.create_all(engine)
 
-    with engine.connect() as conn:
-        try:
-            if DATABASE_URL.startswith("sqlite"):
-                cursor = conn.execute(text("PRAGMA table_info(alerts)"))
-                columns = [row[1] for row in cursor.fetchall()]
-            else:
-                cursor = conn.execute(text(
-                    "SELECT column_name FROM information_schema.columns WHERE table_name='alerts'"
-                ))
-                columns = [row[0] for row in cursor.fetchall()]
+    with engine.begin() as conn:
+        if DATABASE_URL.startswith("sqlite"):
+            rows = conn.execute(text("PRAGMA table_info(alerts)")).fetchall()
+            columns = {row[1] for row in rows}
+        else:
+            rows = conn.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = 'alerts'"
+                )
+            ).fetchall()
+            columns = {row[0] for row in rows}
 
-            if "is_buzzing" not in columns:
-                conn.execute(text("ALTER TABLE alerts ADD COLUMN is_buzzing BOOLEAN DEFAULT 0"))
-                print("Database migration: Added is_buzzing column")
-            if "alert_on" not in columns:
-                conn.execute(text("ALTER TABLE alerts ADD COLUMN alert_on VARCHAR DEFAULT 'AVAILABLE'"))
-                print("Database migration: Added alert_on column")
-            if "last_checked_status" not in columns:
-                conn.execute(text("ALTER TABLE alerts ADD COLUMN last_checked_status VARCHAR"))
-                print("Database migration: Added last_checked_status column")
-            if "last_checked_time" not in columns:
-                conn.execute(text("ALTER TABLE alerts ADD COLUMN last_checked_time VARCHAR"))
-                print("Database migration: Added last_checked_time column")
+        migrations = [
+            ("is_buzzing", "ALTER TABLE alerts ADD COLUMN is_buzzing BOOLEAN DEFAULT FALSE"),
+            ("is_paused", "ALTER TABLE alerts ADD COLUMN is_paused BOOLEAN DEFAULT FALSE"),
+            ("snoozed_until", "ALTER TABLE alerts ADD COLUMN snoozed_until VARCHAR"),
+            ("alert_on", "ALTER TABLE alerts ADD COLUMN alert_on VARCHAR DEFAULT 'AVAILABLE'"),
+            ("last_checked_status", "ALTER TABLE alerts ADD COLUMN last_checked_status VARCHAR"),
+            ("last_checked_time", "ALTER TABLE alerts ADD COLUMN last_checked_time VARCHAR"),
+        ]
 
-            conn.commit()
-        except Exception as e:
-            print(f"Migration check/execution error: {e}")
+        for col_name, ddl in migrations:
+            if col_name not in columns:
+                conn.execute(text(ddl))
+                logger.info("Database migration: added column '%s'", col_name)
+
+        # Backfill NULL booleans on legacy rows so IS FALSE filters always match
+        conn.execute(text("UPDATE alerts SET is_buzzing = FALSE WHERE is_buzzing IS NULL"))
+        conn.execute(text("UPDATE alerts SET is_paused = FALSE WHERE is_paused IS NULL"))
